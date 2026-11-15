@@ -38,11 +38,55 @@ void main() {
     expect(inferParam('id', p), same(p));
   });
 
-  test('collections and other types throw ArgumentError naming the key', () {
+  group('Iterable is a one-dimensional array', () {
+    test('of int8, float8, bool and text, nulls included', () {
+      expectSame(inferParam('ids', [1, null, 1 << 40]),
+          Param.int8Array([1, null, 1 << 40]));
+      expectSame(inferParam('xs', [1.5, null]), Param.float8Array([1.5, null]));
+      expectSame(
+          inferParam('bs', [true, false]), Param.boolArray([true, false]));
+      expectSame(inferParam('ss', ['a', null, 'b']),
+          Param.textArray(['a', null, 'b']));
+    });
+
+    test('a Set and a lazy Iterable work too', () {
+      expectSame(inferParam('ids', {3, 1}), Param.int8Array([3, 1]));
+      expectSame(
+          inferParam('ids', [1, 2].map((x) => x * 2)), Param.int8Array([2, 4]));
+    });
+
+    test('empty or only nulls is an untyped array literal', () {
+      expectSame(inferParam('ids', <int>[]), Param.untypedArrayOfNulls(0));
+      expectSame(inferParam('ids', [null, null]), Param.untypedArrayOfNulls(2));
+    });
+
+    test('Uint8List stays bytea', () {
+      final bytes = Uint8List.fromList([1, 2]);
+      expectSame(inferParam('y', bytes), Param.bytea(bytes));
+    });
+
+    test('mixed or unsupported elements throw naming the key', () {
+      for (final v in <Object>[
+        [1, 'a'],
+        [1, 1.5],
+        [DateTime.utc(2026)],
+        [
+          [1]
+        ],
+        [Param.uuid('00000000-0000-0000-0000-000000000001')],
+      ]) {
+        expect(
+          () => inferParam('ids', v),
+          throwsA(isA<ArgumentError>().having((e) => e.name, 'name', 'ids')),
+          reason: '$v',
+        );
+      }
+    });
+  });
+
+  test('maps and other types throw ArgumentError naming the key', () {
     for (final v in <Object>[
       {'a': 1},
-      [1, 2],
-      {1},
       Object(),
       Duration.zero,
     ]) {

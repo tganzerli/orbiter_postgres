@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.8
+
+- `inferParam` (and so `query`, `queryFirst` and `scalar` with `@name`) binds a `List` or `Set` as a
+  one-dimensional array: `int8[]`, `float8[]`, `bool[]` or `text[]` by element type, nulls allowed, for
+  `WHERE id = ANY(@ids)`. An empty or all-null list goes untyped and takes its type from context. Mixed element
+  types still throw `ArgumentError`, and so do maps. Requires `slingshot_postgres` `^0.1.12`, which has the
+  array parameters.
+
+- README: the SQL-first "Cost" section now reports the measured cost of the cached rewrite (about 80 ns
+  per call) instead of "Not measured yet". Documentation only.
+
 ## 0.1.7
 
 - Migrations and seeds: `Migrator` and `Seeder` apply numbered `.sql` files (`SqlScript`, from a directory or

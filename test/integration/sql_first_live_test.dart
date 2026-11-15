@@ -215,6 +215,45 @@ void main() {
       );
     });
 
+    test('a list binds as an array for = ANY', () async {
+      if (skipReason != null) return markTestSkipped(skipReason!);
+      const refs = [
+        '00000000-0000-0000-0000-0000000000b1',
+        '00000000-0000-0000-0000-0000000000b2',
+      ];
+      await onPool((exec) async {
+        for (final (id, ref) in [(71, refs[0]), (72, refs[1]), (73, null)]) {
+          await exec.query(
+            'INSERT INTO $_table (id, org, name, active, ref) '
+            'VALUES (@id, 1, @name, true, @ref::uuid) RETURNING id',
+            (r) => r[0],
+            params: {'id': id, 'name': 'arr$id', 'ref': ref},
+          );
+        }
+        final byId = await exec.query(
+          'SELECT id FROM $_table WHERE id = ANY(@ids) ORDER BY id',
+          (r) => r['id']! as int,
+          params: {
+            'ids': [73, 71, 999, null],
+          },
+        );
+        expect(byId, [71, 73]);
+        // A list of uuid strings is text[]: cast, as for a single uuid.
+        final byRef = await exec.query(
+          'SELECT id FROM $_table WHERE ref = ANY(@refs::uuid[]) ORDER BY id',
+          (r) => r['id']! as int,
+          params: {'refs': refs},
+        );
+        expect(byRef, [71, 72]);
+        expect(
+          await exec.scalar<int>(
+              'SELECT count(*)::int4 FROM $_table WHERE id = ANY(@ids)',
+              params: {'ids': <int>[]}),
+          0,
+        );
+      });
+    });
+
     test('inside withTransaction: committed and rolled back', () async {
       if (skipReason != null) return markTestSkipped(skipReason!);
       await withTransaction<void>(pool!, (exec) async {
