@@ -313,6 +313,32 @@ void main() {
       expect(wrapped, direct);
     });
 
+    test('runBatch: typed results on the real executor and through a wrapper',
+        () async {
+      if (skipReason != null) return markTestSkipped(skipReason!);
+      Future<(List<int>, List<String>)> run(
+          PostgresQueryExecutorContract exec) async {
+        final batch = SqlBatch();
+        final n = batch.add('SELECT @a::int + 1 AS v', (r) => r[0] as int,
+            params: {'a': 41});
+        final s = batch.add(
+            "SELECT current_setting('app.tenant_id', true) || @s AS v",
+            (r) => r[0] as String,
+            params: {'s': '!'});
+        await exec.runBatch(batch);
+        return (n.rows, s.rows);
+      }
+
+      final direct = await withTenantTransaction(
+          pool!, 'tenant-b', (tx) => run(tx.executor));
+      expect(direct.$1, [42]);
+      expect(direct.$2, ['tenant-b!']);
+      final wrapped = await withTenantTransaction(
+          pool!, 'tenant-b', (tx) => run(_Wrapper(tx.executor)));
+      expect(wrapped.$1, direct.$1);
+      expect(wrapped.$2, direct.$2);
+    });
+
     test('on RlsTransaction.executor, with the tenant setting visible',
         () async {
       if (skipReason != null) return markTestSkipped(skipReason!);

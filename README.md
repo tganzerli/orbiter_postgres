@@ -278,22 +278,27 @@ where `@name` was meant.
 For a `PostgresRepository`, `namedStmt(sql, params)` returns the positional `(sql, params)` record its
 `*SqlParams` hooks expect.
 
-**Several queries in one round-trip.** `queryBatch` runs independent `@name` queries, each with its own
-values and mapper, and returns one list of mapped rows per query, in order:
+**Several queries in one round-trip.** `SqlBatch` collects independent `@name` queries, each with its own
+values and mapper, and `runBatch` sends them together; each `add` returns a result typed by its mapper:
 
 ```dart
-final out = await exec.queryBatch([
-  SqlBatchQuery('SELECT id, name FROM users WHERE id = @id', User.fromRow, params: {'id': id}),
-  SqlBatchQuery('SELECT * FROM grants WHERE user_id = @id', Grant.fromRow, params: {'id': id}),
-]);
-final users = out[0].cast<User>();
-final grants = out[1].cast<Grant>();
+final batch = SqlBatch();
+final users = batch.add('SELECT id, name FROM users WHERE id = @id', User.fromRow, params: {'id': id});
+final grants = batch.add('SELECT * FROM grants WHERE user_id = @id', Grant.fromRow, params: {'id': id});
+await exec.runBatch(batch);
+final List<User> u = users.rows;
+final List<Grant> g = grants.rows;
 ```
 
-Each list comes back as a `List<Object?>`, so read it with `.cast<T>()`; `out[1] as List<Grant>` throws.
+The results are filled only when every query and mapper succeeded; reading `rows` before that throws
+`StateError`, and a batch runs once.
 
-When the executor implements `PostgresBatchExecutor` (as `slingshot_postgres`'s own does, from 0.1.14) the
-statements reach the server in one round-trip, through the statement cache when it is on. A wrapping executor
+`queryBatch` is the list form: it takes `SqlBatchQuery`s and returns one list per query, in order. Inside a
+`[...]` literal each list comes back as a `List<Object?>`, so read it with `out[1].cast<Grant>()`
+(`out[1] as List<Grant>` throws), or create the query as `SqlBatchQuery<Grant>(...)` to get a `List<Grant>`.
+
+When the executor implements `PostgresBatchExecutor` (as `slingshot_postgres`'s own does, from 0.1.14) both
+forms reach the server in one round-trip, through the statement cache when it is on. A wrapping executor
 that does not forward the capability runs them one after the other, with the same results. The queries must not
 depend on each other; the first failure throws and the rest are not run.
 

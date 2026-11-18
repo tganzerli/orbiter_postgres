@@ -156,6 +156,109 @@ void main() {
       expect(await exec.queryBatch(const []), isEmpty);
       expect(exec.batches, isEmpty);
     });
+
+    test('an explicit type argument gives a List<T> at runtime', () async {
+      final exec = _FakeBatchExec([
+        [
+          ['a'],
+          ['b']
+        ],
+      ]);
+      final out = await exec.queryBatch([
+        SqlBatchQuery<String>('SELECT s FROM u', (r) => r[0] as String),
+      ]);
+      expect(out[0] as List<String>, ['a', 'b']);
+    });
+  });
+
+  group('runBatch', () {
+    test('one executeBatch, typed results, every set released', () async {
+      final exec = _FakeBatchExec([
+        [
+          [1]
+        ],
+        [
+          ['a'],
+          ['b']
+        ],
+      ]);
+      final batch = SqlBatch();
+      final ints = batch.add(
+          'SELECT n FROM t WHERE id = @id', (r) => r[0] as int,
+          params: {'id': 5});
+      final strings = batch.add('SELECT s FROM u', (r) => r[0] as String);
+      expect(batch.length, 2);
+      await exec.runBatch(batch);
+      final List<int> i = ints.rows;
+      final List<String> s = strings.rows;
+      expect(i, [1]);
+      expect(s, ['a', 'b']);
+      expect(ints.rows, isA<List<int>>());
+      expect(strings.rows, isA<List<String>>());
+      expect(exec.sql, isEmpty, reason: 'no one-by-one execute');
+      expect(exec.batches.single.map((q) => q.sql),
+          [r'SELECT n FROM t WHERE id = $1', 'SELECT s FROM u']);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+    });
+
+    test('typed results also without the capability', () async {
+      final exec = _FakeExec([
+        [9]
+      ]);
+      final batch = SqlBatch();
+      final a = batch
+          .add('SELECT 1 WHERE @a', (r) => r[0] as int, params: {'a': true});
+      final b = batch.add('SELECT 2', (r) => '${r[0]}');
+      await exec.runBatch(batch);
+      expect(a.rows, isA<List<int>>());
+      expect(b.rows, isA<List<String>>());
+      expect(b.rows, ['9']);
+      expect(exec.sql, [r'SELECT 1 WHERE $1', 'SELECT 2']);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+    });
+
+    test('a mapper that throws releases every set and fills nothing', () async {
+      final exec = _FakeBatchExec([
+        [
+          [1]
+        ],
+        [
+          [2]
+        ],
+      ]);
+      final batch = SqlBatch();
+      final ok = batch.add('SELECT 1', (r) => r[0]);
+      batch.add<Object?>('SELECT 2', (r) => throw StateError('boom'));
+      await expectLater(exec.runBatch(batch), throwsStateError);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+      expect(() => ok.rows, throwsStateError,
+          reason: 'a failed batch leaves no half-filled results');
+      expect(() => exec.runBatch(batch), throwsStateError,
+          reason: 'a batch runs once, also after a failure');
+    });
+
+    test('rows before running, a second run and add after run throw', () async {
+      final exec = _FakeBatchExec([
+        [
+          [1]
+        ],
+      ]);
+      final batch = SqlBatch();
+      final r = batch.add('SELECT 1', (row) => row[0] as int);
+      expect(() => r.rows, throwsStateError);
+      await exec.runBatch(batch);
+      expect(r.rows, [1]);
+      await expectLater(exec.runBatch(batch), throwsStateError);
+      expect(() => batch.add('SELECT 2', (row) => row[0]), throwsStateError);
+      expect(exec.batches, hasLength(1));
+    });
+
+    test('an empty batch sends nothing', () async {
+      final exec = _FakeBatchExec(const []);
+      await exec.runBatch(SqlBatch());
+      expect(exec.batches, isEmpty);
+      expect(exec.sql, isEmpty);
+    });
   });
 
   group('query', () {

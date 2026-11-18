@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.10
+
+- `SqlBatch` and `runBatch` on `SqlFirstQueries`: the batch of independent `@name` queries with typed results.
+  Each `SqlBatch.add` returns a `SqlBatchResult<T>` whose `rows` is a `List<T>` once the batch ran, with no
+  `.cast<T>()`. Same single round-trip through `PostgresBatchExecutor`, same one-by-one fallback, every result set
+  released. Results are filled only when the whole batch succeeded; `rows` before that, a second `runBatch` and
+  `add` after running throw `StateError`.
+- `queryBatch`: each list is now built by its own `SqlBatchQuery`, so a query created with an explicit type
+  argument (`SqlBatchQuery<Grant>(...)`) comes back as a `List<Grant>` and `as List<Grant>` works. Queries whose
+  type is inferred inside the list literal still give `List<Object?>`, as before; `.cast<T>()` keeps working. A
+  typed list rejects `add` of another type.
+
 ## 0.1.9
 
 - `queryBatch` on `SqlFirstQueries`: several independent `@name` queries (`SqlBatchQuery`, each with its own

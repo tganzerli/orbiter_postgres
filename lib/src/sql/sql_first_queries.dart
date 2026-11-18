@@ -66,8 +66,14 @@ extension SqlFirstQueries on PostgresQueryExecutorContract {
 
   /// Runs several independent [queries] and maps each one's rows with its
   /// own mapper. Returns one list per query, in order; element `i` holds the
-  /// `T` values of `queries[i]`. Each list is a `List<Object?>`: read it
-  /// back with `out[1].cast<Grant>()`, not `as List<Grant>` (that throws).
+  /// values of `queries[i]`.
+  ///
+  /// Each list is built by its own [SqlBatchQuery], so it is a `List<T>` at
+  /// runtime only when the query was created with an explicit type argument
+  /// (`SqlBatchQuery<Grant>(...)`). Inside a `[...]` literal the type is
+  /// otherwise inferred as `Object?`: read it back with
+  /// `out[1].cast<Grant>()`, not `as List<Grant>` (that throws). For typed
+  /// results without either, use [SqlBatch] and [runBatch].
   ///
   /// When the executor supports it ([PostgresBatchExecutor], as
   /// `slingshot_postgres`'s own executor does), the statements go to the
@@ -82,11 +88,58 @@ extension SqlFirstQueries on PostgresQueryExecutorContract {
   Future<List<List<Object?>>> queryBatch(
       List<SqlBatchQuery<Object?>> queries) async {
     if (queries.isEmpty) return const [];
+    return _runQueries(queries);
+  }
+
+  /// Runs every query added to [batch] and fills its [SqlBatchResult]s:
+  ///
+  /// ```dart
+  /// final batch = SqlBatch();
+  /// final users = batch.add('SELECT id, name FROM users WHERE id = @id',
+  ///     User.fromRow, params: {'id': id});
+  /// final grants = batch.add('SELECT * FROM grants WHERE user_id = @id',
+  ///     Grant.fromRow, params: {'id': id});
+  /// await exec.runBatch(batch);
+  /// users.rows; // List<User>
+  /// ```
+  ///
+  /// Same round-trip, ordering, failure and release rules as [queryBatch].
+  /// The results are filled only when every query and mapper succeeded. A
+  /// batch runs once: a second call throws [StateError], also after a
+  /// failure. An empty batch sends nothing.
+  Future<void> runBatch(SqlBatch batch) async {
+    batch._start();
+    try {
+      final slots = batch._results;
+      if (slots.isEmpty) {
+        batch._finish(true);
+        return;
+      }
+      final lists = await _runQueries([for (final r in slots) r._query]);
+      for (var i = 0; i < slots.length; i++) {
+        slots[i]._fill(lists[i]);
+      }
+      batch._finish(true);
+    } catch (_) {
+      batch._finish(false);
+      rethrow;
+    }
+  }
+
+  Future<List<List<Object?>>> _runQueries(
+      List<SqlBatchQuery<Object?>> queries) async {
     final self = this;
     if (self is! PostgresBatchExecutor) {
-      return [
-        for (final q in queries) await query(q.sql, q.map, params: q.params)
-      ];
+      final out = <List<Object?>>[];
+      for (final q in queries) {
+        final rs = await _run(q.sql, q.params);
+        try {
+          out.add(q._mapRows(rs.rows));
+        } finally {
+          rs.release();
+        }
+      }
+      return out;
     }
     final batch = <PgBatchQuery>[];
     for (final q in queries) {
@@ -97,7 +150,7 @@ extension SqlFirstQueries on PostgresQueryExecutorContract {
     try {
       return [
         for (var i = 0; i < queries.length; i++)
-          [for (final row in sets[i].rows) queries[i].map(row)]
+          queries[i]._mapRows(sets[i].rows)
       ];
     } finally {
       for (final rs in sets) {
@@ -129,4 +182,64 @@ final class SqlBatchQuery<T> {
   final String sql;
   final T Function(PostgresResultRow row) map;
   final Map<String, Object?> params;
+
+  // Built here, where T is the query's own type argument, so the list is a
+  // List<T> at runtime.
+  List<T> _mapRows(Iterable<PostgresResultRow> rows) =>
+      [for (final row in rows) map(row)];
+}
+
+/// Independent queries to run together with [SqlFirstQueries.runBatch],
+/// each read back through the typed [SqlBatchResult] that [add] returns.
+///
+/// A batch runs once; [add] after [SqlFirstQueries.runBatch] started throws
+/// [StateError].
+final class SqlBatch {
+  final List<SqlBatchResult<Object?>> _results = [];
+  int _state = 0; // 0 open, 1 running, 2 done, 3 failed
+
+  /// Adds a query with `@name` placeholders and [params], mapped with
+  /// [map]; its rows are on the returned result after the batch ran.
+  SqlBatchResult<T> add<T>(
+    String sql,
+    T Function(PostgresResultRow row) map, {
+    Map<String, Object?> params = const {},
+  }) {
+    if (_state != 0) {
+      throw StateError('SqlBatch.add after runBatch started');
+    }
+    final result =
+        SqlBatchResult<T>._(SqlBatchQuery<T>(sql, map, params: params));
+    _results.add(result);
+    return result;
+  }
+
+  /// Number of queries added.
+  int get length => _results.length;
+
+  void _start() {
+    if (_state != 0) {
+      throw StateError('SqlBatch already ran; build a new one');
+    }
+    _state = 1;
+  }
+
+  void _finish(bool ok) => _state = ok ? 2 : 3;
+}
+
+/// The rows of one query of a [SqlBatch], typed by its mapper.
+final class SqlBatchResult<T> {
+  SqlBatchResult._(this._query);
+
+  final SqlBatchQuery<T> _query;
+  List<T>? _rows;
+
+  /// The mapped rows. Throws [StateError] before the batch ran, or when it
+  /// failed.
+  List<T> get rows =>
+      _rows ??
+      (throw StateError(
+          'SqlBatchResult.rows read before runBatch completed successfully'));
+
+  void _fill(List<Object?> rows) => _rows = rows as List<T>;
 }

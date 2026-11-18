@@ -31,4 +31,4 @@ export 'src/rls/tenant_transaction.dart'
 export 'src/sql/named_sql.dart' show NamedSql;
 export 'src/sql/param_inference.dart' show inferParam;
 export 'src/sql/sql_first_queries.dart'
-    show SqlBatchQuery, SqlFirstQueries, namedStmt;
+    show SqlBatch, SqlBatchQuery, SqlBatchResult, SqlFirstQueries, namedStmt;
