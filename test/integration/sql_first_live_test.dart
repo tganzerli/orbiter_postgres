@@ -286,6 +286,33 @@ void main() {
       });
     });
 
+    test(
+        'queryBatch: one round-trip on the real executor, same results '
+        'through a wrapper', () async {
+      if (skipReason != null) return markTestSkipped(skipReason!);
+      final batch = [
+        SqlBatchQuery('SELECT @a::int + 1 AS v', (r) => r[0] as int,
+            params: {'a': 41}),
+        SqlBatchQuery(
+            "SELECT current_setting('app.tenant_id', true) || @s AS v",
+            (r) => r[0] as String,
+            params: {'s': '!'}),
+      ];
+      final direct = await withTenantTransaction(pool!, 'tenant-b', (tx) {
+        expect(tx.executor, isA<PostgresBatchExecutor>());
+        return tx.executor.queryBatch(batch);
+      });
+      expect(direct, [
+        [42],
+        ['tenant-b!']
+      ]);
+      // A wrapping executor that does not implement PostgresBatchExecutor:
+      // the statements run one by one, with the same results.
+      final wrapped = await withTenantTransaction(
+          pool!, 'tenant-b', (tx) => _Wrapper(tx.executor).queryBatch(batch));
+      expect(wrapped, direct);
+    });
+
     test('on RlsTransaction.executor, with the tenant setting visible',
         () async {
       if (skipReason != null) return markTestSkipped(skipReason!);
@@ -298,4 +325,16 @@ void main() {
       expect(seen, 'tenant-x!');
     });
   });
+}
+
+/// A wrapper over an executor that forwards only the contract, as a consumer's
+/// decorator would.
+final class _Wrapper implements PostgresQueryExecutorContract {
+  _Wrapper(this._inner);
+  final PostgresQueryExecutorContract _inner;
+
+  @override
+  Future<PostgresResultSet> execute(String sql,
+          {List<Param> params = const [], bool binaryResult = false}) =>
+      _inner.execute(sql, params: params, binaryResult: binaryResult);
 }

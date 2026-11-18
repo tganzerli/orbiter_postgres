@@ -278,6 +278,25 @@ where `@name` was meant.
 For a `PostgresRepository`, `namedStmt(sql, params)` returns the positional `(sql, params)` record its
 `*SqlParams` hooks expect.
 
+**Several queries in one round-trip.** `queryBatch` runs independent `@name` queries, each with its own
+values and mapper, and returns one list of mapped rows per query, in order:
+
+```dart
+final out = await exec.queryBatch([
+  SqlBatchQuery('SELECT id, name FROM users WHERE id = @id', User.fromRow, params: {'id': id}),
+  SqlBatchQuery('SELECT * FROM grants WHERE user_id = @id', Grant.fromRow, params: {'id': id}),
+]);
+final users = out[0].cast<User>();
+final grants = out[1].cast<Grant>();
+```
+
+Each list comes back as a `List<Object?>`, so read it with `.cast<T>()`; `out[1] as List<Grant>` throws.
+
+When the executor implements `PostgresBatchExecutor` (as `slingshot_postgres`'s own does, from 0.1.14) the
+statements reach the server in one round-trip, through the statement cache when it is on. A wrapping executor
+that does not forward the capability runs them one after the other, with the same results. The queries must not
+depend on each other; the first failure throws and the rest are not run.
+
 ### Cost
 
 A hash lookup of the SQL text and one `Param` per value on each call. Measured on an Apple M4 against

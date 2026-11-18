@@ -55,8 +55,108 @@ final class _FakeExec implements PostgresQueryExecutorContract {
   }
 }
 
+/// An executor with the batch capability: records what [executeBatch] got
+/// and answers each statement with the next canned rows.
+final class _FakeBatchExec extends _FakeExec implements PostgresBatchExecutor {
+  final List<List<List<Object?>>> answers;
+  final batches = <List<PgBatchQuery>>[];
+  _FakeBatchExec(this.answers);
+
+  @override
+  Future<List<PostgresResultSet>> executeBatch(List<PgBatchQuery> queries,
+      {bool binaryResult = false}) async {
+    batches.add(queries);
+    final out = <PostgresResultSet>[];
+    for (var i = 0; i < queries.length; i++) {
+      final rs = _FakeResultSet(answers[i]);
+      sets.add(rs);
+      out.add(rs);
+    }
+    return out;
+  }
+}
+
 void main() {
   setUp(NamedSql.clearCache);
+
+  group('queryBatch', () {
+    test('uses executeBatch when the executor supports it', () async {
+      final exec = _FakeBatchExec([
+        [
+          [1]
+        ],
+        [
+          ['a'],
+          ['b']
+        ],
+      ]);
+      final out = await exec.queryBatch([
+        SqlBatchQuery('SELECT n FROM t WHERE id = @id', (r) => r[0] as int,
+            params: {'id': 5}),
+        SqlBatchQuery('SELECT s FROM u WHERE org = @org AND k = @k',
+            (r) => r[0] as String,
+            params: {'k': 'x', 'org': 2}),
+      ]);
+      expect(out, [
+        [1],
+        ['a', 'b']
+      ]);
+      // The read-back the dartdoc and the README show.
+      final strings = out[1].cast<String>();
+      expect(strings, ['a', 'b']);
+      expect(() => out[1] as List<String>, throwsA(isA<TypeError>()),
+          reason: 'the lists are List<Object?>; `as` is the wrong read-back');
+      expect(exec.sql, isEmpty, reason: 'no one-by-one execute');
+      final sent = exec.batches.single;
+      expect(sent.map((q) => q.sql), [
+        r'SELECT n FROM t WHERE id = $1',
+        r'SELECT s FROM u WHERE org = $1 AND k = $2',
+      ]);
+      expect(sent[1].params.map((p) => p.oid),
+          [Param.int8(2).oid, const Param.text('x').oid]);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+    });
+
+    test('runs one after the other without the capability', () async {
+      final exec = _FakeExec([
+        [9]
+      ]);
+      final out = await exec.queryBatch([
+        SqlBatchQuery('SELECT 1 WHERE @a', (r) => r[0], params: {'a': true}),
+        SqlBatchQuery('SELECT 2', (r) => r[0]),
+      ]);
+      expect(out, [
+        [9],
+        [9]
+      ]);
+      expect(exec.sql, [r'SELECT 1 WHERE $1', 'SELECT 2']);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+    });
+
+    test('releases every set when a mapper throws', () async {
+      final exec = _FakeBatchExec([
+        [
+          [1]
+        ],
+        [
+          [2]
+        ],
+      ]);
+      await expectLater(
+          exec.queryBatch([
+            SqlBatchQuery('SELECT 1', (r) => r[0]),
+            SqlBatchQuery('SELECT 2', (r) => throw StateError('boom')),
+          ]),
+          throwsStateError);
+      expect(exec.sets.every((rs) => rs.releases == 1), isTrue);
+    });
+
+    test('an empty list sends nothing', () async {
+      final exec = _FakeBatchExec(const []);
+      expect(await exec.queryBatch(const []), isEmpty);
+      expect(exec.batches, isEmpty);
+    });
+  });
 
   group('query', () {
     test('rewrites, binds in order, maps every row and releases', () async {

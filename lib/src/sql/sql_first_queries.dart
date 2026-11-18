@@ -64,6 +64,48 @@ extension SqlFirstQueries on PostgresQueryExecutorContract {
     }
   }
 
+  /// Runs several independent [queries] and maps each one's rows with its
+  /// own mapper. Returns one list per query, in order; element `i` holds the
+  /// `T` values of `queries[i]`. Each list is a `List<Object?>`: read it
+  /// back with `out[1].cast<Grant>()`, not `as List<Grant>` (that throws).
+  ///
+  /// When the executor supports it ([PostgresBatchExecutor], as
+  /// `slingshot_postgres`'s own executor does), the statements go to the
+  /// server in ONE round-trip, through the statement cache when it is on.
+  /// Otherwise (a wrapping executor that does not forward the capability)
+  /// they run one after the other: same results, no round-trip saving.
+  ///
+  /// The statements must not depend on each other. The first failure throws
+  /// (naming that statement) and the rest are not run; a transaction around
+  /// the call stays open for its owner to end. Every result set is
+  /// released, also when a mapper throws.
+  Future<List<List<Object?>>> queryBatch(
+      List<SqlBatchQuery<Object?>> queries) async {
+    if (queries.isEmpty) return const [];
+    final self = this;
+    if (self is! PostgresBatchExecutor) {
+      return [
+        for (final q in queries) await query(q.sql, q.map, params: q.params)
+      ];
+    }
+    final batch = <PgBatchQuery>[];
+    for (final q in queries) {
+      final named = NamedSql.cached(q.sql);
+      batch.add(PgBatchQuery(named.sql, named.bind(q.params)));
+    }
+    final sets = await (self as PostgresBatchExecutor).executeBatch(batch);
+    try {
+      return [
+        for (var i = 0; i < queries.length; i++)
+          [for (final row in sets[i].rows) queries[i].map(row)]
+      ];
+    } finally {
+      for (final rs in sets) {
+        rs.release();
+      }
+    }
+  }
+
   Future<PostgresResultSet> _run(String sql, Map<String, Object?> params) {
     final named = NamedSql.cached(sql);
     final bound = named.bind(params);
@@ -77,4 +119,14 @@ extension SqlFirstQueries on PostgresQueryExecutorContract {
 SqlStmt namedStmt(String sql, Map<String, Object?> params) {
   final named = NamedSql.cached(sql);
   return (named.sql, named.bind(params));
+}
+
+/// One statement of [SqlFirstQueries.queryBatch]: SQL with `@name`
+/// placeholders, its values, and the mapper for its rows.
+final class SqlBatchQuery<T> {
+  const SqlBatchQuery(this.sql, this.map, {this.params = const {}});
+
+  final String sql;
+  final T Function(PostgresResultRow row) map;
+  final Map<String, Object?> params;
 }

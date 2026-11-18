@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- `queryBatch` on `SqlFirstQueries`: several independent `@name` queries (`SqlBatchQuery`, each with its own
+  mapper), one list of mapped rows per query. When the executor implements `PostgresBatchExecutor` (as
+  `slingshot_postgres`'s own does) they go to the server in one round-trip, through the statement cache when it is
+  on; otherwise they run one after the other, with the same results. Requires `slingshot_postgres` `^0.1.14`.
+
 ## 0.1.8
 
 - `inferParam` (and so `query`, `queryFirst` and `scalar` with `@name`) binds a `List` or `Set` as a
