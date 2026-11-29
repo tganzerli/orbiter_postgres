@@ -23,8 +23,14 @@ final class RlsTransaction {
   /// Other transaction-local settings applied with the tenant.
   final Map<String, String> _localSettings;
 
+  /// Whether [executeAndCommit] may run: only in `withTenantTransaction`.
+  /// The middleware decides the COMMIT from the response status, which a
+  /// handler committing early would bypass.
+  final bool _fusedCommitAllowed;
+
   bool _rollbackOnly = false;
   bool _deferredCommit = false;
+  bool _committed = false;
 
   @internal
   RlsTransaction.internal(
@@ -32,7 +38,9 @@ final class RlsTransaction {
     this.tenantId,
     this.settingName, {
     Map<String, String> localSettings = const {},
-  }) : _localSettings = localSettings;
+    bool fusedCommitAllowed = false,
+  })  : _localSettings = localSettings,
+        _fusedCommitAllowed = fusedCommitAllowed;
 
   /// Executor pinned to the transaction. Throws [TransactionStateError] once
   /// the transaction has ended.
@@ -45,7 +53,115 @@ final class RlsTransaction {
   bool get rollbackOnly => _rollbackOnly;
 
   /// Forces a rollback for this request, whatever the response status.
-  void setRollbackOnly() => _rollbackOnly = true;
+  ///
+  /// Throws [StateError] after a successful [executeAndCommit]: the
+  /// transaction is already committed.
+  void setRollbackOnly() {
+    if (_committed) {
+      throw StateError(
+          'setRollbackOnly() after executeAndCommit(): already committed');
+    }
+    _rollbackOnly = true;
+  }
+
+  /// Whether [executeAndCommit] committed the transaction.
+  @internal
+  bool get committed => _committed;
+
+  /// Runs [sql] and the `COMMIT` in one round-trip and returns the rows of
+  /// [sql], which the caller releases. When it returns, the transaction is
+  /// committed and ended: the executor is no longer usable, and an error
+  /// thrown later by the function passed to `withTenantTransaction`
+  /// propagates without undoing the commit.
+  ///
+  /// The round-trip saving needs a unit of work that implements
+  /// [PostgresCommitWith] (`PostgresUnitOfWork` from `slingshot_postgres`
+  /// 0.1.15); any other runs `execute` and then `commit`, with the same
+  /// results.
+  ///
+  /// - [sql] fails: its error propagates as is and the transaction is
+  ///   rolled back; nothing is committed.
+  /// - the `COMMIT` fails: [RlsCommitException] with `afterResponse: false`,
+  ///   as when `withTenantTransaction` commits.
+  /// - the connection is lost, at any point of the call:
+  ///   [RlsCommitException] with `afterResponse: false` and the
+  ///   `ConnectionLostException` as cause. With the statement and the
+  ///   `COMMIT` in one batch the client cannot tell whether the `COMMIT` ran,
+  ///   so both paths report the loss the same way: not committed, or not
+  ///   known to be.
+  ///
+  /// Only available in `withTenantTransaction`: in the `rlsTransaction`
+  /// middleware the response status decides the commit, so this throws
+  /// [StateError] there. Also [StateError] after [setRollbackOnly].
+  Future<PostgresResultSet> executeAndCommit(
+    String sql, {
+    List<Param> params = const [],
+    bool binaryResult = false,
+  }) async {
+    if (!_fusedCommitAllowed) {
+      throw StateError('executeAndCommit() is only available in '
+          'withTenantTransaction; in the rlsTransaction middleware the '
+          'response status decides the commit');
+    }
+    if (_rollbackOnly) {
+      throw StateError(
+          'executeAndCommit() after setRollbackOnly(): would commit a '
+          'transaction marked for rollback');
+    }
+    final uow = _uow;
+    final PostgresResultSet rs;
+    try {
+      if (uow is PostgresCommitWith) {
+        rs = await (uow as PostgresCommitWith)
+            .commitWith(PgBatchQuery(sql, params), binaryResult: binaryResult);
+      } else {
+        rs = await _executeThenCommitInSeries(uow, sql, params, binaryResult);
+      }
+    } on PostgresCommitFailedException catch (error) {
+      throw RlsCommitException(
+        tenantId,
+        error.cause,
+        error.causeStackTrace,
+        afterResponse: false,
+      );
+    } on ConnectionLostException catch (error, stackTrace) {
+      throw RlsCommitException(tenantId, error, stackTrace,
+          afterResponse: false);
+    }
+    _committed = true;
+    return rs;
+  }
+
+  /// Fallback of [executeAndCommit] for a unit of work without
+  /// [PostgresCommitWith]: two round-trips, the same contract.
+  Future<PostgresResultSet> _executeThenCommitInSeries(
+    UnitOfWork<PostgresQueryExecutorContract> uow,
+    String sql,
+    List<Param> params,
+    bool binaryResult,
+  ) async {
+    final PostgresResultSet rs;
+    try {
+      rs = await uow.executor
+          .execute(sql, params: params, binaryResult: binaryResult);
+    } on ConnectionLostException catch (error, stackTrace) {
+      await uow.close();
+      throw RlsCommitException(tenantId, error, stackTrace,
+          afterResponse: false);
+    } on Object {
+      await uow.close();
+      rethrow;
+    }
+    try {
+      await uow.commit();
+    } catch (error, stackTrace) {
+      rs.release();
+      await uow.close();
+      throw RlsCommitException(tenantId, error, stackTrace,
+          afterResponse: false);
+    }
+    return rs;
+  }
 
   /// `set_config(name, tenant, true)`: transaction-local, both values bound as
   /// parameters (Extended protocol), first statement of the transaction.

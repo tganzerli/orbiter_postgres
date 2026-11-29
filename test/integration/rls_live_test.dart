@@ -18,6 +18,10 @@ import 'dart:io';
 import 'package:orbiter/orbiter.dart';
 import 'package:orbiter_postgres/orbiter_postgres.dart';
 import 'package:slingshot_postgres/slingshot_postgres.dart';
+// The round-trip counter is a test-only member of the driver's executor.
+// ignore: implementation_imports
+import 'package:slingshot_postgres/src/postgres/postgres_query_executor.dart'
+    show PostgresQueryExecutor;
 import 'package:test/test.dart';
 
 const _adminConn =
@@ -51,6 +55,10 @@ const _fixture = [
   'GRANT USAGE ON SCHEMA rls_mw TO rls_mw_app',
   'GRANT SELECT, INSERT, UPDATE, DELETE ON rls_mw.note TO rls_mw_app',
   'GRANT USAGE, SELECT ON SEQUENCE rls_mw.note_id_seq TO rls_mw_app',
+  // A constraint checked at COMMIT, to make a real COMMIT fail.
+  'CREATE TABLE rls_mw.deferred_key (k int UNIQUE DEFERRABLE INITIALLY DEFERRED)',
+  'ALTER TABLE rls_mw.deferred_key OWNER TO rls_mw_owner',
+  'GRANT SELECT, INSERT, DELETE ON rls_mw.deferred_key TO rls_mw_app',
 ];
 
 Future<List<String>> column(
@@ -562,6 +570,333 @@ void main() {
       } finally {
         await pool.close();
       }
+    });
+  });
+
+  for (final resetOff in [true, false]) {
+    group(
+        'executeAndCommit, repository mode, '
+        'reset ${resetOff ? 'null' : 'default'}', () {
+      late PostgresConnectionPool pool;
+
+      setUp(() async {
+        if (skipReason != null) return;
+        pool = PostgresConnectionPool(resetOff
+            ? PoolConfig(
+                connInfo: _appConn,
+                minSize: 1,
+                maxSize: 2,
+                sessionResetQuery: null,
+                statementCacheSize: 16)
+            : PoolConfig(connInfo: _appConn, minSize: 1, maxSize: 2));
+        await pool.start();
+      });
+
+      tearDown(() async {
+        if (skipReason != null) return;
+        await expectPoolFree(pool);
+        await pool.close();
+        await withPostgresConnection<void>(admin!, (exec) async {
+          (await exec.execute('DELETE FROM rls_mw.note')).release();
+          (await exec.execute('DELETE FROM rls_mw.deferred_key')).release();
+        });
+      });
+
+      Future<List<String>> bodiesOf(String tenant) => withTenantTransaction(
+          pool,
+          tenant,
+          (tx) => column(tx.executor, 'SELECT body AS v FROM rls_mw.note'));
+
+      test('14. returns the row; the tenant sees it, the other does not',
+          () async {
+        if (skipReason != null) {
+          markTestSkipped(skipReason!);
+          return;
+        }
+        final body = await withTenantTransaction(pool, _tenantA, (tx) async {
+          final rs = await tx.executeAndCommit(
+            r'INSERT INTO rls_mw.note (tenant_id, body) '
+            r'VALUES ($1::uuid, $2) RETURNING body AS v',
+            params: [Param.text(_tenantA), Param.text('fused')],
+          );
+          try {
+            return rs.row(0).getString('v');
+          } finally {
+            rs.release();
+          }
+        });
+        expect(body, 'fused');
+        expect(await bodiesOf(_tenantA), ['fused']);
+        expect(await bodiesOf(_tenantB), isEmpty);
+      });
+
+      test('15. statement + COMMIT cost one round-trip', () async {
+        if (skipReason != null) {
+          markTestSkipped(skipReason!);
+          return;
+        }
+        late int cost;
+        await withTenantTransaction(pool, _tenantA, (tx) async {
+          final before = PostgresQueryExecutor.debugNativeSubmits;
+          (await tx.executeAndCommit(
+            r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+            params: [Param.text(_tenantA), Param.text('one')],
+          ))
+              .release();
+          cost = PostgresQueryExecutor.debugNativeSubmits - before;
+        });
+        // The default reset runs on release, one round-trip of its own.
+        expect(cost, resetOff ? 1 : 2);
+        expect(await bodiesOf(_tenantA), ['one']);
+      });
+
+      test('16. a row for another tenant is refused by the policy', () async {
+        if (skipReason != null) {
+          markTestSkipped(skipReason!);
+          return;
+        }
+        await expectLater(
+          withTenantTransaction(
+            pool,
+            _tenantA,
+            (tx) => tx.executeAndCommit(
+              r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+              params: [Param.text(_tenantB), Param.text('smuggled')],
+            ),
+          ),
+          throwsA(isA<QueryFailedException>().having((e) => e.serverMessage,
+              'serverMessage', contains('row-level security'))),
+        );
+        expect(await bodiesOf(_tenantB), isEmpty);
+        expect(await bodiesOf(_tenantA), isEmpty);
+      });
+
+      test('3 (live). a COMMIT that fails: RlsCommitException, nothing kept',
+          () async {
+        if (skipReason != null) {
+          markTestSkipped(skipReason!);
+          return;
+        }
+        await expectLater(
+          withTenantTransaction(pool, _tenantA, (tx) async {
+            (await tx.executor
+                    .execute('INSERT INTO rls_mw.deferred_key VALUES (1)'))
+                .release();
+            // Same key: the deferred UNIQUE fires at the COMMIT.
+            return tx
+                .executeAndCommit('INSERT INTO rls_mw.deferred_key VALUES (1)');
+          }),
+          throwsA(isA<RlsCommitException>()
+              .having((e) => e.afterResponse, 'afterResponse', isFalse)
+              .having((e) => e.cause, 'cause', isA<QueryFailedException>())),
+        );
+        final n = await withTenantTransaction(
+            pool,
+            _tenantA,
+            (tx) => column(tx.executor,
+                'SELECT count(*)::text AS v FROM rls_mw.deferred_key'));
+        expect(n, ['0']);
+      });
+
+      test('17. localSettings still apply to the fused statement', () async {
+        if (skipReason != null) {
+          markTestSkipped(skipReason!);
+          return;
+        }
+        final seen = await withTenantTransaction(pool, _tenantA, (tx) async {
+          final rs = await tx.executeAndCommit(
+            r'INSERT INTO rls_mw.note (tenant_id, body) '
+            r"VALUES ($1::uuid, current_setting('app.correlation_id', true)) "
+            r'RETURNING body AS v',
+            params: [Param.text(_tenantA)],
+          );
+          try {
+            return rs.row(0).getString('v');
+          } finally {
+            rs.release();
+          }
+        }, localSettings: {'app.correlation_id': 'corr-17'});
+        expect(seen, 'corr-17');
+      });
+    });
+  }
+
+  group('standard localSettings, repository mode', () {
+    late PostgresConnectionPool pool;
+
+    setUp(() async {
+      if (skipReason != null) return;
+      pool = PostgresConnectionPool(PoolConfig(
+          connInfo: _appConn, minSize: 1, maxSize: 2, sessionResetQuery: null));
+      await pool.start();
+    });
+
+    tearDown(() async {
+      if (skipReason != null) return;
+      await expectPoolFree(pool);
+      await pool.close();
+      await withPostgresConnection<void>(admin!, (exec) async {
+        (await exec.execute('DELETE FROM rls_mw.note')).release();
+      });
+    });
+
+    bool skipped() {
+      if (skipReason != null) markTestSkipped(skipReason!);
+      return skipReason != null;
+    }
+
+    test('4. lock_timeout: waiting on a locked row fails with lock timeout',
+        () async {
+      if (skipped()) return;
+      await withTenantTransaction(pool, _tenantA, (tx) async {
+        (await tx.executor.execute(
+                r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+                params: [Param.text(_tenantA), Param.text('locked')]))
+            .release();
+      });
+      final holding = Completer<void>();
+      final release = Completer<void>();
+      final holder = withTenantTransaction(pool, _tenantA, (tx) async {
+        (await tx.executor.execute(
+                "SELECT body AS v FROM rls_mw.note WHERE body = 'locked' FOR UPDATE"))
+            .release();
+        holding.complete();
+        await release.future;
+      });
+      await holding.future;
+      try {
+        await expectLater(
+          withTenantTransaction(
+            pool,
+            _tenantA,
+            (tx) => column(tx.executor,
+                "SELECT body AS v FROM rls_mw.note WHERE body = 'locked' FOR UPDATE"),
+            localSettings: {'lock_timeout': '100ms'},
+          ),
+          throwsA(isA<QueryFailedException>().having((e) => e.serverMessage,
+              'serverMessage', contains('lock timeout'))),
+        );
+      } finally {
+        release.complete();
+        await holder;
+      }
+    });
+
+    test('5. statement_timeout: a slow statement is cancelled', () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(
+          pool,
+          _tenantA,
+          (tx) => column(tx.executor, 'SELECT pg_sleep(1)::text AS v'),
+          localSettings: {'statement_timeout': '100ms'},
+        ),
+        throwsA(isA<QueryFailedException>().having((e) => e.serverMessage,
+            'serverMessage', contains('statement timeout'))),
+      );
+    });
+
+    test(
+        '6. idle_in_transaction_session_timeout: the server ends the session, '
+        'the pool recovers', () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async {
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          return column(tx.executor, 'SELECT 1::text AS v');
+        }, localSettings: {'idle_in_transaction_session_timeout': '200ms'}),
+        throwsA(isA<ConnectionLostException>()),
+      );
+      // The slot reconnects: the next transaction works.
+      expect(
+          await withTenantTransaction(pool, _tenantA,
+              (tx) => column(tx.executor, 'SELECT 1::text AS v')),
+          ['1']);
+    });
+
+    test(
+        '6b. idle_in_transaction_session_timeout, then executeAndCommit: '
+        'RlsCommitException', () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async {
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          return tx.executeAndCommit(
+            r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+            params: [Param.text(_tenantA), Param.text('idle')],
+          );
+        }, localSettings: {'idle_in_transaction_session_timeout': '200ms'}),
+        throwsA(isA<RlsCommitException>()
+            .having((e) => e.afterResponse, 'afterResponse', isFalse)
+            .having((e) => e.cause, 'cause', isA<ConnectionLostException>())),
+      );
+      expect(
+          await withTenantTransaction(pool, _tenantA,
+              (tx) => column(tx.executor, 'SELECT body AS v FROM rls_mw.note')),
+          isEmpty);
+    });
+
+    test(
+        '6c. idle_in_transaction_session_timeout, then the final COMMIT: '
+        'RlsCommitException', () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async {
+          (await tx.executor.execute(
+                  r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+                  params: [Param.text(_tenantA), Param.text('idle')]))
+              .release();
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+          return 'done';
+        }, localSettings: {'idle_in_transaction_session_timeout': '200ms'}),
+        throwsA(isA<RlsCommitException>()
+            .having((e) => e.afterResponse, 'afterResponse', isFalse)),
+      );
+      expect(
+          await withTenantTransaction(pool, _tenantA,
+              (tx) => column(tx.executor, 'SELECT body AS v FROM rls_mw.note')),
+          isEmpty);
+    });
+
+    test('7. the value does not reach the next borrow of the connection',
+        () async {
+      if (skipped()) return;
+      final single = PostgresConnectionPool(PoolConfig(
+          connInfo: _appConn, minSize: 1, maxSize: 1, sessionResetQuery: null));
+      await single.start();
+      try {
+        String? pid;
+        final inside =
+            await withTenantTransaction(single, _tenantA, (tx) async {
+          pid =
+              (await column(tx.executor, 'SELECT pg_backend_pid()::text AS v'))
+                  .single;
+          return column(
+              tx.executor, "SELECT current_setting('lock_timeout') AS v");
+        }, localSettings: {'lock_timeout': '123ms'});
+        expect(inside, ['123ms']);
+        final after = await withTenantTransaction(single, _tenantA, (tx) async {
+          expect(
+              (await column(tx.executor, 'SELECT pg_backend_pid()::text AS v'))
+                  .single,
+              pid,
+              reason: 'same connection');
+          return column(
+              tx.executor, "SELECT current_setting('lock_timeout') AS v");
+        });
+        expect(after, ['0']);
+      } finally {
+        await single.close();
+      }
+    });
+
+    test('8. an invalid value is an RlsContextException', () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async => 0,
+            localSettings: {'lock_timeout': 'abc'}),
+        throwsA(isA<RlsContextException>()),
+      );
     });
   });
 }

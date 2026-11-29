@@ -125,6 +125,23 @@ void main() {
       expect(uow.calls, ['begin', 'commit']);
     });
 
+    test('13. executeAndCommit is refused before touching the database',
+        () async {
+      final request = _request();
+      final response = await build()(request, (r) async {
+        await expectLater(
+          r.rls.executeAndCommit(r'INSERT INTO t VALUES ($1)'),
+          throwsA(isA<StateError>()),
+        );
+        return Response.ok(body: 'x');
+      });
+
+      expect(response.statusCode, 200);
+      // Only the tenant's set_config ran; the middleware committed as usual.
+      expect(uow.executed, [r'SELECT set_config($1, $2, true)']);
+      expect(uow.calls, ['begin', 'commit']);
+    });
+
     test('status >= 400 rolls back and does not commit', () async {
       final request = _request();
       await build()(request, (_) => Response(409, body: 'conflict'));

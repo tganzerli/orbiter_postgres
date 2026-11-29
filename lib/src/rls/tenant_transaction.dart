@@ -19,6 +19,10 @@ import 'rls_transaction.dart';
 /// - [body] throws: rollback, and the error is rethrown;
 /// - [RlsTransaction.setRollbackOnly] was called: rollback, and the value of
 ///   [body] is returned;
+/// - [RlsTransaction.executeAndCommit] committed: nothing more is sent, and
+///   the value of [body] is returned;
+/// - an `executeAndCommit` failed and [body] caught the error: nothing was
+///   committed, and the value of [body] is returned;
 /// - otherwise `COMMIT`; on failure, rollback and [RlsCommitException] with
 ///   `afterResponse: false`.
 ///
@@ -62,6 +66,7 @@ Future<T> withTenantTransactionOn<T>(
     tenantId,
     settingName,
     localSettings: settings,
+    fusedCommitAllowed: true,
   );
   try {
     await tx.applyContext();
@@ -78,6 +83,12 @@ Future<T> withTenantTransactionOn<T>(
     rethrow;
   }
 
+  // executeAndCommit already committed: nothing left to do.
+  if (tx.committed) return result;
+  // The transaction ended without a commit: an executeAndCommit failed and
+  // the function caught the error. Nothing was committed; as with
+  // setRollbackOnly, the value is returned.
+  if (!tx.isActive) return result;
   if (tx.rollbackOnly) {
     await tx.abort();
     return result;
@@ -96,16 +107,28 @@ Future<T> withTenantTransactionOn<T>(
   return result;
 }
 
-/// PostgreSQL only accepts a custom setting with a prefix (`app.x`). Checked
-/// here so a bad name fails before a connection is taken, not as an
-/// [RlsContextException] inside the transaction.
+/// Standard settings accepted in `localSettings`, besides prefixed custom
+/// ones. A closed list: every one is `USERSET` and none changes the role or
+/// what the session can see, and a misspelt name still fails before the pool.
+const _standardLocalSettings = {
+  'lock_timeout',
+  'statement_timeout',
+  'idle_in_transaction_session_timeout',
+};
+
+/// PostgreSQL only accepts a custom setting with a prefix (`app.x`); the
+/// standard ones allowed are [_standardLocalSettings]. Checked here so a bad
+/// name fails before a connection is taken, not as an [RlsContextException]
+/// inside the transaction.
 void _checkLocalSettings(Map<String, String> settings, String settingName) {
   for (final name in settings.keys) {
+    if (_standardLocalSettings.contains(name)) continue;
     if (name.isEmpty || !name.contains('.')) {
       throw ArgumentError.value(
         name,
         'localSettings',
-        'must be a prefixed custom setting, such as app.correlation_id',
+        'must be a prefixed custom setting, such as app.correlation_id, or '
+            'one of ${_standardLocalSettings.join(', ')}',
       );
     }
     if (name == settingName) {

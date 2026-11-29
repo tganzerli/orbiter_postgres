@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.11
+
+- `RlsTransaction.executeAndCommit(sql, params:)`: inside `withTenantTransaction`, the last statement and the `COMMIT`
+  in one round-trip, returning the statement's rows (through `PostgresUnitOfWork.commitWith`, `slingshot_postgres`
+  0.1.15). A failing statement propagates its own error and nothing is committed; a failing `COMMIT` or a lost
+  connection, at any point of the call, raises `RlsCommitException(afterResponse: false)`. `withTenantTransaction`
+  sends no second `COMMIT`; if the function catches a failed `executeAndCommit` and returns, nothing is committed and
+  the value is returned. `setRollbackOnly()` before it makes it throw `StateError`, and after it throws `StateError`
+  itself. Refused with `StateError` in the `rlsTransaction` middleware, where the response status decides the commit.
+  A unit of work without the capability runs the statement and the `COMMIT` one after the other.
+- `localSettings` of `withTenantTransaction` accepts three standard settings besides prefixed custom ones:
+  `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout`, applied in the same transaction-local
+  `set_config` as the tenant, so they end with the transaction. Any other name without a dot still throws
+  `ArgumentError` before the pool is touched, now listing the accepted ones; an invalid value is an
+  `RlsContextException`.
+
 ## 0.1.10
 
 - `SqlBatch` and `runBatch` on `SqlFirstQueries`: the batch of independent `@name` queries with typed results.

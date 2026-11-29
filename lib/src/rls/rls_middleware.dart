@@ -91,6 +91,8 @@ InterceptorFunction rlsTransactionOn({
       return onUnavailable(request, error);
     }
 
+    // No fusedCommitAllowed: here the response status decides the commit,
+    // so executeAndCommit is refused (StateError).
     final tx = RlsTransaction.internal(uow, tenant, settingName);
     // Registered before next(): LIFO runs the hooks of the handler first.
     request.addCleanupHook(tx.finish);

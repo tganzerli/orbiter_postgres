@@ -199,18 +199,74 @@ both, under the same database policy.
 | the function throws | rollback, and the error is rethrown |
 | `tx.setRollbackOnly()` | rollback, and the value is still returned |
 | `COMMIT` fails | rollback, then `RlsCommitException` with `afterResponse: false` |
+| `tx.executeAndCommit` committed | nothing more is sent; the value is returned |
+| `tx.executeAndCommit` failed and the function caught it | nothing was committed; the value is returned |
 
 The connection goes back to the pool on every exit. `TenantRequiredException`
 is not an `RlsException`: there is no tenant and no database error behind it.
+
+**`executeAndCommit`: the last statement and the `COMMIT` in one round-trip.**
+When the work ends with a write whose rows you need (an `INSERT … RETURNING`, a
+function call), send it together with the `COMMIT`:
+
+```dart
+final id = await withTenantTransaction(pool, principal.tenantId, (tx) async {
+  // ... reads or writes through tx.executor ...
+  final rs = await tx.executeAndCommit(
+    r'SELECT audit.append($1, $2) AS id',
+    params: [Param.text(kind), Param.text(payload)],
+  );
+  try {
+    return rs.row(0).getInt('id');
+  } finally {
+    rs.release();
+  }
+});
+```
+
+Locks taken in the transaction are held for one round-trip less. When it
+returns, the transaction **is committed**: the executor can no longer be used,
+`setRollbackOnly()` throws `StateError`, and an error thrown afterwards by the
+function propagates without undoing the commit. If the statement fails, its
+own error propagates and nothing is committed; if the `COMMIT` fails, or the
+connection is lost at any point of the call (the client cannot tell then whether
+the `COMMIT` ran), `RlsCommitException` with `afterResponse: false`, as above.
+The single round-trip needs `slingshot_postgres` 0.1.15 or later (with a unit of
+work that is not a `PostgresUnitOfWork`, the statement and the `COMMIT` run one
+after the other). It is only available here: in the `rlsTransaction`
+middleware the response status decides the commit, so `executeAndCommit` throws
+`StateError` there.
 
 **`localSettings`** are other transaction-local settings applied in the same
 first statement as the tenant, one `set_config(name, value, true)` each, every
 name and value bound as a parameter:
 `SELECT set_config($1, $2, true), set_config($3, $4, true), ...`. Names must be
-prefixed custom settings (`app.correlation_id`); an empty name, a name without
-a dot or the tenant's own `settingName` throws `ArgumentError` before the pool
-is touched. Without `localSettings` the statement is the one `rlsTransaction`
-sends.
+prefixed custom settings (`app.correlation_id`) or one of three standard
+settings: `lock_timeout`, `statement_timeout` and
+`idle_in_transaction_session_timeout`. Any other name without a dot (a
+misspelling, `role`, `search_path`), an empty name or the tenant's own
+`settingName` throws `ArgumentError` before the pool is touched. The standard
+names are matched as written here, in lower case (PostgreSQL would also accept
+`LOCK_TIMEOUT`; this check does not). Without
+`localSettings` the statement is the one `rlsTransaction` sends.
+
+The standard settings bound how long this one transaction waits, without
+changing the session's defaults; they end with the transaction:
+
+```dart
+await withTenantTransaction(pool, tenantId, (tx) async {
+  // ... SELECT ... FOR UPDATE on a hot row ...
+}, localSettings: {'lock_timeout': '2s', 'statement_timeout': '5s'});
+```
+
+| Setting exceeded | What the caller gets |
+|---|---|
+| `lock_timeout` | the statement's `QueryFailedException`, with the server message "canceling statement due to lock timeout" |
+| `statement_timeout` | the statement's `QueryFailedException`, with the server message "canceling statement due to statement timeout" |
+| `idle_in_transaction_session_timeout` | the server ends the session: the next statement gets `ConnectionLostException`; `executeAndCommit`, or the `COMMIT` at the end of the function, gets `RlsCommitException`; the pool reconnects the slot |
+
+The value is passed as is; the server validates it, so an invalid one
+(`'abc'`) is an `RlsContextException`.
 
 `withTenantTransactionOn` is the same function over any `UnitOfWork` factory,
 for tests without the native library or a database. The rules above about the
