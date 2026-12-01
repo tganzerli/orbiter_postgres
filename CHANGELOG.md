@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.12
+
+- `withTenantTransaction(..., fuseContext: true)`: the tenant and `localSettings` statement is sent in one batch with
+  the first statement the function sends through `tx.executor` (`execute`, `executeBatch`) or with
+  `executeAndCommit`, the deferred `BEGIN` included: one round-trip less per transaction. A function that sends
+  nothing commits it with the `COMMIT`, in one round-trip. The context is still the first statement of the
+  transaction and, if it fails, the server skips what was sent with it; the failure is an `RlsContextException`
+  thrown by that first call inside the function, and `withTenantTransaction` rethrows it even if the function catches
+  it, committing nothing. If that first call fails for any other reason (a malformed parameter, a refused or lost
+  connection), nothing else is sent through the transaction and it is not committed: later calls, and the end of
+  `withTenantTransaction`, raise `RlsContextException`. Default `false`: without the flag nothing changes. Needs `slingshot_postgres` 0.1.16
+  (`PostgresCommitWithLeading`, `PgBatchQueryFailedException`); a unit of work without the capability sends the
+  context on its own. The `rlsTransaction` middleware is unchanged.
+
 ## 0.1.11
 
 - `RlsTransaction.executeAndCommit(sql, params:)`: inside `withTenantTransaction`, the last statement and the `COMMIT`

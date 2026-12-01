@@ -237,6 +237,39 @@ after the other). It is only available here: in the `rlsTransaction`
 middleware the response status decides the commit, so `executeAndCommit` throws
 `StateError` there.
 
+**`fuseContext: true`: the tenant context with the first statement.** By
+default the tenant and `localSettings` statement has a round-trip of its own,
+before the function runs. With `fuseContext: true` it is sent together with the
+first statement the function sends through `tx.executor` (an `execute`, an
+`executeBatch`, or `executeAndCommit`), in one batch, the deferred `BEGIN`
+included: one round-trip less per transaction.
+
+```dart
+await withTenantTransaction(pool, principal.tenantId, (tx) async {
+  // BEGIN, set_config and this SELECT in one round-trip.
+  final rs = await tx.executor.execute(
+      r'SELECT * FROM appointment WHERE id = $1', params: [Param.int4(id)]);
+  // ...
+}, fuseContext: true);
+```
+
+The context is still the first statement of the transaction, bound and
+transaction-local, and if it fails the server skips the statements sent with it:
+nothing of the function runs against a missing or wrong tenant, and nothing is
+committed. What changes is **where the failure shows**: the
+`RlsContextException` is thrown by that first call, inside the function, instead
+of before it. `withTenantTransaction` rethrows it even if the function catches
+it (or turns it into another error) and returns. If that first call fails for
+any other reason (a malformed parameter, a refused or lost connection), the
+context cannot be taken as applied: the caller gets the original error, every
+later use of `tx.executor` (and `executeAndCommit`) throws the
+`RlsContextException` without sending anything, and the transaction is not
+committed. A function that sends nothing
+commits the context with the `COMMIT`, in one round-trip, so an invalid value is
+still an `RlsContextException`. Needs `slingshot_postgres` 0.1.16
+(`PostgresCommitWithLeading`); a unit of work without it falls back to the
+context on its own. Not available in the `rlsTransaction` middleware.
+
 **`localSettings`** are other transaction-local settings applied in the same
 first statement as the tenant, one `set_config(name, value, true)` each, every
 name and value bound as a parameter:

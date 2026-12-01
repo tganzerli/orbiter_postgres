@@ -899,4 +899,144 @@ void main() {
       );
     });
   });
+
+  group('fused context (fuseContext: true), repository mode', () {
+    late PostgresConnectionPool pool;
+
+    setUp(() async {
+      if (skipReason != null) return;
+      pool = PostgresConnectionPool(PoolConfig(
+          connInfo: _appConn,
+          minSize: 1,
+          maxSize: 2,
+          sessionResetQuery: null,
+          statementCacheSize: 16));
+      await pool.start();
+    });
+
+    tearDown(() async {
+      if (skipReason != null) return;
+      await expectPoolFree(pool);
+      await pool.close();
+      await withPostgresConnection<void>(admin!, (exec) async {
+        (await exec.execute('DELETE FROM rls_mw.note')).release();
+      });
+    });
+
+    bool skipped() {
+      if (skipReason != null) markTestSkipped(skipReason!);
+      return skipReason != null;
+    }
+
+    Future<void> insert(RlsTransaction tx, String tenant, String body) async =>
+        (await tx.executor.execute(
+                r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+                params: [Param.text(tenant), Param.text(body)]))
+            .release();
+
+    test('1. one round-trip for BEGIN, the context and the first statement',
+        () async {
+      if (skipped()) return;
+      final before = PostgresQueryExecutor.debugNativeSubmits;
+      await withTenantTransaction(pool, _tenantA, (tx) async {
+        await insert(tx, _tenantA, 'a1');
+      }, fuseContext: true);
+      // BEGIN + set_config + INSERT, then COMMIT.
+      expect(PostgresQueryExecutor.debugNativeSubmits - before, 2);
+    });
+
+    test('7. isolation: alternating tenants each see only their rows',
+        () async {
+      if (skipped()) return;
+      for (final (t, b) in [
+        (_tenantA, 'a'),
+        (_tenantB, 'b'),
+        (_tenantA, 'a2')
+      ]) {
+        await withTenantTransaction(pool, t, (tx) => insert(tx, t, b),
+            fuseContext: true);
+      }
+      for (final (t, expected) in [
+        (_tenantA, ['a', 'a2']),
+        (_tenantB, ['b']),
+      ]) {
+        final seen = await withTenantTransaction(
+            pool,
+            t,
+            (tx) => column(
+                tx.executor, 'SELECT body AS v FROM rls_mw.note ORDER BY id'),
+            fuseContext: true);
+        expect(seen, expected, reason: 'tenant $t');
+      }
+    });
+
+    test('7b. the policy rejects a row of another tenant in the fused batch',
+        () async {
+      if (skipped()) return;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) => insert(tx, _tenantB, 'x'),
+            fuseContext: true),
+        throwsA(isA<QueryFailedException>().having(
+            (e) => e, 'not context', isNot(isA<RlsContextException>()))),
+      );
+    });
+
+    test(
+        '2. an invalid context value: RlsContextException, nothing read or '
+        'written', () async {
+      if (skipped()) return;
+      var reached = false;
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async {
+          await insert(tx, _tenantA, 'never');
+          reached = true;
+        }, localSettings: {'lock_timeout': 'abc'}, fuseContext: true),
+        throwsA(isA<RlsContextException>()),
+      );
+      expect(reached, isFalse);
+      final rows = await withTenantTransaction(pool, _tenantA,
+          (tx) => column(tx.executor, 'SELECT body AS v FROM rls_mw.note'),
+          fuseContext: true);
+      expect(rows, isEmpty);
+    });
+
+    test('5. executeAndCommit first: one round-trip, committed', () async {
+      if (skipped()) return;
+      final before = PostgresQueryExecutor.debugNativeSubmits;
+      await withTenantTransaction(pool, _tenantA, (tx) async {
+        (await tx.executeAndCommit(
+                r'INSERT INTO rls_mw.note (tenant_id, body) VALUES ($1::uuid, $2)',
+                params: [Param.text(_tenantA), Param.text('ec')]))
+            .release();
+      }, fuseContext: true);
+      expect(PostgresQueryExecutor.debugNativeSubmits - before, 1);
+      final rows = await withTenantTransaction(pool, _tenantA,
+          (tx) => column(tx.executor, 'SELECT body AS v FROM rls_mw.note'));
+      expect(rows, ['ec']);
+    });
+
+    test(
+        '6. empty body: context with the COMMIT; an invalid value is still '
+        'an RlsContextException', () async {
+      if (skipped()) return;
+      final before = PostgresQueryExecutor.debugNativeSubmits;
+      await withTenantTransaction(pool, _tenantA, (tx) async {},
+          fuseContext: true);
+      expect(PostgresQueryExecutor.debugNativeSubmits - before, 1);
+      await expectLater(
+        withTenantTransaction(pool, _tenantA, (tx) async {},
+            localSettings: {'lock_timeout': 'abc'}, fuseContext: true),
+        throwsA(isA<RlsContextException>()),
+      );
+    });
+
+    test('8. default mode: the context keeps its own round-trip', () async {
+      if (skipped()) return;
+      final before = PostgresQueryExecutor.debugNativeSubmits;
+      await withTenantTransaction(pool, _tenantA, (tx) async {
+        await insert(tx, _tenantA, 'd');
+      });
+      expect(PostgresQueryExecutor.debugNativeSubmits - before, 3);
+    });
+  });
 }
