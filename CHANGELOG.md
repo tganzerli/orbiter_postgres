@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13
+
+- The pubspec declares the supported platforms (Linux and macOS, those of `slingshot_postgres`), so pub.dev no
+  longer lists Android, iOS and Windows. No code change; dependency floors unchanged.
+
 ## 0.1.12
 
 - `withTenantTransaction(..., fuseContext: true)`: the tenant and `localSettings` statement is sent in one batch with

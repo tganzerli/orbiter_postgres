@@ -3,13 +3,17 @@ description: >
   PostgreSQL kit for orbiter: the pieces for using it together
   with slingshot_postgres (a per-request row-level-security transaction
   middleware and a prefix tsquery builder).
-version: 0.1.12
+version: 0.1.13
 
 repository: https://github.com/tganzerli/orbiter_postgres
 topics:
   - postgres
   - rls
   - backend
+
+platforms:
+  linux:
+  macos:
 
 environment:
   sdk: ^3.6.0
