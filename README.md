@@ -481,6 +481,29 @@ a separator. Each word becomes a quoted prefix lexeme, joined with `&`.
 
 One regular expression pass over the input. Not measured.
 
+## `PostgresTestTransaction`: roll back each test
+
+```dart
+import 'package:orbiter_postgres/testing.dart';
+
+final tx = await PostgresTestTransaction.open(pool);
+try {
+  await withTenantTransactionOn(tx.unitOfWork, tenantId, createOrder);
+  // tx.executor sees what the unit "committed".
+} finally {
+  await tx.rollback(); // nothing is left in the database
+}
+```
+
+`rlsTransactionOn(unitOfWorkFactory: tx.unitOfWork, ...)` works the same way. Each unit is a savepoint, so:
+
+- the tenant setting lasts until `tx.rollback()`: **do not use it to test isolation between tenants**;
+- deferred constraints and triggers never run, and `now()` does not move;
+- code that uses the pool directly is outside the test transaction;
+- changing the isolation level (`SET TRANSACTION ISOLATION LEVEL`) fails inside a unit;
+- code that calls `savepoint` on its unit of work cannot be tested with it;
+- one unit at a time.
+
 ## Example: CRUD server
 
 `example/main.dart` wires `BackendServer`, `Pipeline` and `Router` to the native pool. It

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- `package:orbiter_postgres/testing.dart`: `PostgresTestTransaction` runs a whole test inside one transaction rolled
+  back at the end. Its `unitOfWork` goes where a unit-of-work factory is taken (`withTenantTransactionOn`,
+  `rlsTransactionOn`), and each unit is a savepoint. Nothing changes in the production API; dependency floors
+  unchanged.
+
 ## 0.1.13
 
 - The pubspec declares the supported platforms (Linux and macOS, those of `slingshot_postgres`), so pub.dev no
